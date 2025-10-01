@@ -1,0 +1,570 @@
+import tkinter as tk
+import cv2
+from PIL import Image, ImageTk
+import psycopg2
+from psycopg2 import sql
+from psycopg2.extras import execute_values
+from datetime import datetime, timedelta
+from tkinter import messagebox
+import  os
+from tkinter import simpledialog
+import time
+from tkinter import filedialog
+from io import BytesIO
+import io
+from tkinter import PhotoImage
+import imutils
+import numpy as np
+import pickle
+import face_recognition
+import threading
+
+url = "rtsp://admin:adr12345@192.168.1.23:554"
+nip = None
+id_mesin=1
+value_hsvlfg=1
+# Buka kamera
+frame = None
+lock = threading.Lock() 
+
+cap = cv2.VideoCapture(0)
+
+# Menyimpan NIP yang sudah absen dan timestamp terakhir kali terdeteksi
+absent_nips = {}
+# Dictionary untuk menyimpan waktu terakhir tampilan data
+waktu_terakhir_nip = {}
+status_terakhir_nip = {}
+encoding_path = "C:/Users/RIZAL.PRASETYO/Documents/PT SELAMAT SEMPURNA/Deepface_faceRecognizer_v003/Deepface_faceRecognizer_v003/training/encoding1.pickle"
+
+
+    # Memuat encoding wajah
+with open(encoding_path, "rb") as file:
+    data = pickle.load(file)
+
+largest_face = None
+latest_frame = None  # Menyimpan frame terbaru
+lock = threading.Lock()  # Lock untuk mencegah race condition
+def detect_faces():
+    global latest_frame, nip
+
+    while True:
+        if latest_frame is None:
+            time.sleep(0.1)
+            continue
+        
+        with lock:
+            frame_copy = latest_frame.copy()
+
+        rgb = cv2.cvtColor(frame_copy, cv2.COLOR_BGR2RGB)
+        rgb = imutils.resize(rgb, width=400)
+        r = frame_copy.shape[1] / float(rgb.shape[1])
+
+        boxes = face_recognition.face_locations(rgb, model="hog")
+        encodings = face_recognition.face_encodings(rgb, boxes)
+
+        names = []
+        for encoding in encodings:
+            matches = face_recognition.compare_faces(data["encodings"], encoding, tolerance=0.38)
+            name = "Unknown"
+
+            if True in matches:
+                matchedIdxs = [i for (i, b) in enumerate(matches) if b]
+                counts = {}
+                for i in matchedIdxs:
+                    matched_name = data["names"][i]
+                    counts[matched_name] = counts.get(matched_name, 0) + 1
+                
+                name = max(counts, key=counts.get)
+
+                print(name)
+
+            nip = os.path.basename(name) if name != "Unknown" else "Unknown"
+            pegawai_data = get_pegawai_data(nip) if name != "Unknown" else None
+            _, image_binary = cv2.imencode('.jpg', frame_copy)
+            image_binary = image_binary.tobytes()
+
+            current_time = time.time()
+            status = attendance_var.get()
+            status_color = {"MASUK": "blue", "KELUAR": "red"}.get(status, "white")
+
+            # ✅ **Tampilkan foto terlepas dari status verifikasi**
+            try:
+                image = Image.open(io.BytesIO(image_binary)).resize((200, 280))
+                photo = ImageTk.PhotoImage(image)
+                captured_face_label.config(image=photo)
+                captured_face_label.image = photo
+            except Exception as e:
+                print(f"Error memuat gambar: {e}")
+                captured_face_label.image = None  
+
+            # ✅ **Jika wajah terverifikasi**
+            if pegawai_data:
+                if nip not in status_terakhir_nip or status_terakhir_nip[nip] != status:
+                    simpan_database_verifikasi(nip, status, image_binary)
+                    status_terakhir_nip[nip] = status
+                    absent_nips[nip] = current_time
+                    waktu_terakhir_nip[nip] = current_time
+                    tampilkan_data_pegawai(pegawai_data['info'], pegawai_data['foto'], update_waktu=True)
+                else:
+                    if nip not in absent_nips or (current_time - absent_nips[nip] > 10):
+                        simpan_database_verifikasi(nip, status, image_binary)
+                        absent_nips[nip] = current_time
+                    if nip not in waktu_terakhir_nip or (current_time - waktu_terakhir_nip[nip] > 10):
+                        waktu_terakhir_nip[nip] = current_time
+                        tampilkan_data_pegawai(pegawai_data['info'], pegawai_data['foto'], update_waktu=True)
+                    else:
+                        tampilkan_data_pegawai(pegawai_data['info'], pegawai_data['foto'], update_waktu=False)
+
+                status_label.config(text=status, fg=status_color)
+                status_value_label.config(text="Terverifikasi", fg="#ADFF2F")
+
+            # **Jika wajah tidak dikenali**
+            else:
+                status_label.config(text="-", fg="red")
+                status_value_label.config(text="Tidak Terverifikasi", fg="red")
+                tampilkan_data_pegawai({}, None, update_waktu=True)  # Kosongkan data pegawai
+
+            names.append(name)
+
+        #**Gambar bounding box pada wajah**
+        for ((top, right, bottom, left), name) in zip(boxes, names):
+            top, right, bottom, left = map(lambda x: int(x * r), [top, right, bottom, left])
+            cv2.rectangle(frame_copy, (left, top), (right, bottom), (0, 255, 0), 2)
+            y = max(top - 15, 15)
+            cv2.putText(frame_copy, name, (left, y), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2)
+
+        with lock:
+            latest_frame = frame_copy
+
+        time.sleep(0.5)
+
+
+def show_camera():
+    """Fungsi untuk membaca frame dari kamera dan memperbarui UI."""
+    global latest_frame
+
+    ret, frame = cap.read()
+    if not ret:
+        print("Tidak bisa membaca frame.")
+        return
+
+    with lock:
+        latest_frame = frame.copy()  # Simpan frame terbaru
+        frame = latest_frame.copy() 
+
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    image_pil = Image.fromarray(rgb_frame)
+    image_pil = image_pil.resize((340, 280))
+    photo = ImageTk.PhotoImage(image_pil)
+
+    camera_label.config(image=photo)
+    camera_label.image = photo
+
+    camera_label.after(10, show_camera)
+
+# Mulai thread deteksi wajah
+threading.Thread(target=detect_faces, daemon=True).start()
+# # Variabel global untuk menyimpan wajah terbesar yang terdeteksi
+
+
+# Fungsi utilitas untuk mendapatkan koneksi database
+def get_db_connection():
+    try:
+        return psycopg2.connect(
+            dbname="Absen_server",
+            user="postgres",
+            password="qazwsx",
+            host="localhost",
+            port="5432"
+        )
+    except Exception as e:
+        print(f"Error saat menghubungkan ke database: {e}")
+        raise
+
+
+def simpan_database_verifikasi(nip, status, image_binary):
+    # Convert status to integer (1 for "MASUK", 0 for "KELUAR")
+    status_int = 1 if status == "MASUK"  else 0
+    # Query untuk mengambil data pegawai berdasarkan NIP
+    query_hrmas1 = "SELECT h1eiiy, h1emid, h1emnm, h1denm FROM hrmas1 WHERE LOWER(TRIM(h1emid)) = LOWER(TRIM(%s))"
+    
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cursor:
+                # Mengambil data pegawai dari tabel hrmas1
+                cursor.execute(query_hrmas1, (nip,))
+                result = cursor.fetchone()
+
+                if result is not None:
+                    hseiiy, hsmid, hsemnm, hsdenm = result
+                    
+                    # Menyusun query untuk menyimpan data verifikasi
+                    query = """
+                        INSERT INTO habsen (hsmciy, hseiiy, hsemid, hsemnm, hsdenm, hstime, hsstat, hspict, hsvlfg) 
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s,%s)
+                    """
+                    # Menyusun data untuk disimpan ke dalam tabel habsen
+                    data = (id_mesin, hseiiy, hsmid, hsemnm, hsdenm, datetime.now(), status_int, psycopg2.Binary(image_binary), value_hsvlfg)
+                    
+                    # Menyimpan data ke tabel habsen
+                    cursor.execute(query, data)
+                    conn.commit()
+                    # print(f"Data verifikasi untuk NIP {nip} berhasil disimpan ke database.")
+                else:
+                    print(f"NIP {nip} tidak ditemukan di tabel hrmas1.")
+    except Exception as e:
+        print(f"Error saat menyimpan data verifikasi: {e}")
+
+
+# def handle_verify(nip, frame):
+
+
+#     # Tampilkan foto dan informasi pegawai
+#     if pegawai_data is not None:
+        
+#         # display_captured_face(frame, nip, status)
+#     else:
+        
+#         return
+
+    
+# Fungsi untuk mendapatkan waktu saat ini
+def get_current_time():
+    waktu_saat_ini = datetime.now().strftime("%H:%M:%S")
+    status = attendance_var.get()
+
+   
+    return f"{waktu_saat_ini}"
+
+def tampilkan_data_pegawai(info_data, image_binary, update_waktu=False):
+
+   # Ambil waktu saat ini hanya jika diperbolehkan update
+    if update_waktu:
+        waktu_saat_ini = datetime.now().strftime("%H:%M:%S")  # Selalu format jam:menit:detik
+        waktu_label.config(text=f"{'Waktu'.ljust(30)}: {waktu_saat_ini}", fg="white")
+    
+    if info_data:  # Jika info_data ada, tampilkan informasinya
+        nama_label.config(text=f"{'Nama'.ljust(30)}: {info_data.get('Nama', '-')}", fg="white")
+        nip_label.config(text=f"{'NIP'.ljust(32)}: {info_data.get('NIP', '-')}", fg="white")
+        departemen_label.config(text=f"{'Departemen'.ljust(25)}: {info_data.get('Departemen', '-')}",fg="white")
+        # waktu_label.config(text=f"{'Waktu'.ljust(30)}: {waktu_saat_ini}",fg="white")
+    else:  # Jika info_data kosong, kosongkan tampilan
+        nama_label.config(text=f"{'Nama'.ljust(30)}: TIDAK TERDAFTAR", fg="red")
+        nip_label.config(text=f"{'NIP'.ljust(32)}: -", fg="red")
+        departemen_label.config(text=f"{'Departemen'.ljust(25)}: -", fg="red")
+        waktu_label.config(text=f"{'Waktu'.ljust(30)}: -", fg="red")
+    # Update gambar pegawai jika ada, jika tidak kosongkan gambar
+    if image_binary:
+        try:
+            image = Image.open(io.BytesIO(image_binary))  # Convert byte ke gambar
+            image = image.resize((200, 280))  # Sesuaikan ukuran gambar
+            photo = ImageTk.PhotoImage(image)
+            image_label.config(image=photo)
+            image_label.image = photo  # Menyimpan referensi foto untuk update selanjutnya
+        except Exception as e:
+            print(f"Error memuat gambar: {e}")
+            image_label.config(image="")  # Kosongkan gambar jika error
+            image_label.image = None
+    else:
+        image_label.config(image="")  # Kosongkan gambar jika tidak ada data
+        image_label.image = None
+
+
+
+def get_pegawai_data(nip):
+    """Fungsi untuk mengambil data pegawai dan gambar berdasarkan NIP"""
+    
+    # Query untuk mengambil data dari tabel hrmas1
+    query_pegawai = """
+        SELECT h1eiiy, h1emid, h1emnm, h1denm 
+        FROM hrmas1 
+        WHERE LOWER(TRIM(h1emid)) = LOWER(TRIM(%s))
+    """
+    
+    # Query untuk mengambil gambar berdasarkan h1eiiy dari tabel hrmasf
+    query_gambar = """
+        SELECT f1pict 
+        FROM hrmasf 
+        WHERE f1eiiy = %s
+    """
+    
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cursor:
+                # Mengambil data pegawai berdasarkan NIP dari tabel hrmas1
+                cursor.execute(query_pegawai, (nip,))
+                row = cursor.fetchone()
+
+                if row:
+                    h1eiiy, nip,nama, departemen = row
+                    
+                    # Mengambil gambar berdasarkan h1eiiy dari tabel hrmasf
+                    cursor.execute(query_gambar, (h1eiiy,))
+                    foto_row = cursor.fetchone()
+                    foto_biner = foto_row[0] if foto_row else None  # Ambil foto jika ada
+                    
+                    # Menyusun data untuk dikembalikan
+                    info_data = {
+                        "Nama": nama,
+                        "NIP": nip,
+                        "Departemen": departemen,
+                    }
+                    
+                    # Mengembalikan informasi pegawai dan foto biner
+                    return {'info': info_data, 'foto': foto_biner}
+                else:
+                    # print(f"NIP {nip} tidak ditemukan di tabel hrmas1.")
+                    return None
+    except Exception as e:
+        print(f"Error saat mengambil data pegawai: {e}")
+        return None
+
+   
+# Fungsi untuk mereset status ke "Scan Barcode..." setelah 5 detik
+def reset_status():
+    root.after(5000, lambda: status_value_label.config(text="Scan Barcode...", fg="white"))
+
+
+# Variabel untuk menyimpan label yang aktif
+current_label = None
+
+def update_label(event=None):
+    global current_label  # Variabel untuk menyimpan label yang sedang ditampilkan
+
+    status = attendance_var.get()
+
+    # Menghapus label lama jika ada
+    if current_label:
+        current_label.destroy()
+
+    # Tentukan teks dan warna berdasarkan status
+    if status == "MASUK":
+        label_text = "SILAHKAN ABSENSI MASUK"
+        label_color = "blue"
+    elif status == "KELUAR":
+        label_text = "SILAHKAN ABSENSI KELUAR"
+        label_color = "red"
+    else:
+        label_text = ""
+        label_color = "white"
+
+    # Buat label baru dengan teks dan warna yang sesuai
+    current_label = tk.Label(
+        content_frame,
+        text=label_text,
+        font=("Arial Black", 12),
+        bg="#008080",
+        fg=label_color
+    )
+
+    # Tempatkan label pada posisi yang diinginkan
+    current_label.place(x=5, y=110)
+
+    selected_value = attendance_var.get()
+
+    if selected_value == "MASUK":
+        radio_masuk.config(selectcolor="blue")   # Warna saat aktif
+        radio_keluar.config( selectcolor="#008080")  # Kembali ke warna default
+        status_box.config(bg="blue") 
+    elif selected_value == "KELUAR":
+        radio_keluar.config( selectcolor="red")  # Warna saat aktif
+        radio_masuk.config( selectcolor="#008080")  # Kembali ke warna default
+        status_box.config(bg="red") 
+
+
+
+# Membuat root window
+root = tk.Tk()
+root.attributes('-fullscreen', True)
+root.title("Sistem Absensi")
+
+# ################### Frame Utama (Konten) #####################
+content_frame = tk.Frame(
+    root, 
+    bg="#008080", 
+    bd=5, 
+    relief="solid", 
+    highlightbackground="#00CED1",
+    highlightthickness=5
+)
+content_frame.pack(fill="both", expand=True, side="right", padx=0, pady=0)
+
+
+# Create status box for verification (kotak di belakang frame kamera)
+status_box = tk.Frame(content_frame, width=450, height=280, bg="#008080")  # Ukuran disesuaikan
+status_box.place(x=50, y=282)
+
+# ==================== Label Utama ==================== #
+content_label = tk.Label(
+    content_frame,
+    text="ABSENSI POS 1",
+    font=("Arial Black", 14, "bold"),
+    fg="white",
+    bg="#008080",
+    padx=0,
+    pady=0
+)
+content_label.pack(pady=5)
+
+# ==================== Garis Separator ==================== #
+separator = tk.Frame(content_frame, bg="white", height=3)  # Warna bisa disesuaikan
+separator.pack(fill="x", padx=0, pady=5)  # Full ke samping, dengan sedikit jarak
+
+# ================= Frame Radio Button di Pinggir Kiri ================= #
+radio_frame = tk.Frame(content_frame, bg="#008080")
+radio_frame.pack(fill="x", padx=20, pady=0)  # Ditempatkan di kiri
+
+def create_radio_button(frame, text, value):
+    return tk.Radiobutton(
+        frame,
+        text=text,
+        variable=attendance_var,
+        value=value,
+        font=("Arial Black", 13, "bold"),
+        fg="white",
+        bg="#008080",
+        activebackground="#008080",
+        selectcolor="#008080",
+        relief="raised",
+        bd=3,
+        indicatoron=False,
+        width=17,  # Ukuran tombol seragam
+        height=1,  # Menambah tinggi agar lebih proporsional
+        command=update_label
+    )
+
+
+attendance_var = tk.StringVar(value="verifikasi")
+
+# ==================== Radio Buttons ==================== #
+radio_masuk = create_radio_button(radio_frame, "ABSENSI MASUK", "MASUK")
+radio_masuk.pack(side="left", padx=30, pady=0)  # Jarak antar tombol
+
+radio_keluar = create_radio_button(radio_frame, "ABSENSI KELUAR", "KELUAR")
+radio_keluar.pack(side="left", padx=30, pady=0)  # Jarak antar tombol
+
+# ==================== Separator Kiri ==================== #
+separator_kiri = tk.Frame(content_frame, bg="white", height=3, width=600)  # Separator kiri dengan lebar tertentu
+separator_kiri.place(x=0, y=100)  # Menempatkan separator kiri dengan jarak tertentu
+
+# ==================== Separator Kanan ==================== #
+separator_kanan = tk.Frame(content_frame, bg="white", height=3, width=610)  # Separator kanan dengan lebar tertentu
+separator_kanan.place(x=650, y=100)  # Menempatkan separator kanan dengan jarak tertentu
+
+# ==================== Label Absensi Terakhir ==================== #
+Absensiterakhir_label = tk.Label(
+    content_frame,  # Menempatkan label di dalam label_frame
+    text="ABSENSI TERAKHIR",
+    font=("Arial Black", 14, "bold"),
+    fg="white",
+    bg="#008080",
+    padx=200,
+    pady=0
+)
+Absensiterakhir_label.place(x=630, y=60)  # Menempatkan label tepat di atas separator kanan
+
+# ==================== Teks Status ==================== #
+status_label = tk.Label(
+    content_frame,
+    text=f"{'Status'.ljust(30)}: ",  # Jarak antara teks "Status" dan ":"
+    font=("Arial Black", 12, "bold"),
+    fg="white",
+    bg="#008080"
+)
+status_label.place(x=5, y=150)
+
+# Label untuk nilai status (default: kosong)
+status_value_label = tk.Label(
+    content_frame,
+    text="Scan Barcode...",  # Status awal
+    font=("Arial Black", 12, "bold"),
+    fg="white",
+    bg="#008080"
+)
+status_value_label.place(x=200, y=150)
+
+##################### KAMERA FRAME ###############################
+camera_frame = tk.Frame(content_frame, bg="#008080", height=250, width=250)
+camera_frame.pack(side="left", padx=100, pady=20 )
+
+camera_title = tk.Label(
+    camera_frame,
+    text="KAMERA",
+    font=("Arial Black", 12, "bold"),
+    fg="white",
+    bg="#008080"
+)
+camera_title.pack(padx=0, pady=10)
+
+# Create the camera_label outside the function to avoid re-creating it on every call
+camera_label = tk.Label(camera_frame)
+camera_label.pack()
+
+##################### INFORMASI DI SAMPING TEXT BOX ###################
+# Frame untuk informasi pegawai
+info_frame = tk.Frame(content_frame, bg="#008080")
+info_frame.pack(fill="x", padx=0, pady=15)
+
+# Label untuk menampilkan informasi pegawai
+nama_label = tk.Label(info_frame, text="Nama: -", font=("Arial Black", 11), fg="white", bg="#008080", anchor="w", padx=10)
+nama_label.grid(row=0, column=0, sticky="w", padx=10, pady=5)
+
+nip_label = tk.Label(info_frame, text="NIP: -", font=("Arial Black", 11), fg="white", bg="#008080", anchor="w", padx=10)
+nip_label.grid(row=1, column=0, sticky="w", padx=10, pady=5)
+
+departemen_label = tk.Label(info_frame, text="Departemen: -", font=("Arial Black", 11), fg="white", bg="#008080", anchor="w", padx=10)
+departemen_label.grid(row=2, column=0, sticky="w", padx=10, pady=5)
+
+waktu_label = tk.Label(info_frame, text="Waktu: -", font=("Arial Black", 11), fg="white", bg="#008080", anchor="w", padx=10)
+waktu_label.grid(row=3, column=0, sticky="w", padx=10, pady=5)
+# Label untuk status
+status_label = tk.Label(info_frame, text="Status: -", font=("Arial Black", 11), fg="white", bg="#008080", anchor="w", padx=0)
+status_label.grid(row=3, column=1, sticky="w", padx=0, pady=5)
+
+# Frame untuk menampung FOTO PROFIL dan FOTO CAPTURE
+image_frame = tk.Frame(info_frame, bg="#008080")
+image_frame.grid(row=6, column=0, columnspan=2, pady=20)
+
+# Label untuk judul FOTO PROFIL
+image_personal_title = tk.Label(
+    image_frame,
+    text="FOTO PROFIL",
+    font=("Arial Black", 11, "bold"),
+    fg="white",
+    bg="#008080"
+)
+image_personal_title.grid(row=0, column=0, sticky="w", padx=15, pady=5)
+
+# Label untuk menampilkan FOTO PROFIL
+image_label = tk.Label(image_frame, bg="#008080")
+image_label.grid(row=1, column=0, sticky="w", padx=10, pady=10)  # Gambar berada di bawah "FOTO PROFIL"
+
+# Label untuk judul FOTO CAPTURE
+image_capture_title = tk.Label(
+    image_frame,
+    text="FOTO CAPTURE",
+    font=("Arial Black", 11, "bold"),
+    fg="white",
+    bg="#008080"
+)
+image_capture_title.grid(row=0, column=1, sticky="w", padx=15, pady=5)  # Judul berada di kolom 1
+
+# Label untuk gambar yang dicapture (wajah)
+captured_face_label = tk.Label(image_frame, bg="#008080")
+captured_face_label.grid(row=1, column=1, sticky="w", padx=10, pady=10)  # Gambar berada di samping "FOTO CAPTURE"
+# Jika ingin bisa keluar dari fullscreen dengan tombol ESC
+root.bind("<Escape>", lambda event: root.attributes("-fullscreen", False))
+
+
+update_label()
+# Menjalankan fungsi untuk menampilkan kamera
+show_camera()
+# Menjalankan aplikasi
+root.mainloop()
+
+# Tutup kamera saat aplikasi ditutup
+cap.release()
+cv2.destroyAllWindows()
+   
+      #192.168.1.23
+            #pass:adr12345
